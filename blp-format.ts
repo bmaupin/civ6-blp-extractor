@@ -148,6 +148,7 @@ export const DXGI_FORMATS: Record<
 > = {
   28: { name: 'R8G8B8A8_UNORM', bytesPerPixel: 4 },
   29: { name: 'R8G8B8A8_UNORM_SRGB', bytesPerPixel: 4 },
+  61: { name: 'R8_UNORM', bytesPerPixel: 1 },
   71: { name: 'BC1_UNORM', blockBytes: 8 }, // DXT1
   72: { name: 'BC1_UNORM_SRGB', blockBytes: 8 },
   74: { name: 'BC2_UNORM', blockBytes: 16 }, // DXT3

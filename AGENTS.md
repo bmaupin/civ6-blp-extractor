@@ -8,17 +8,18 @@
     - Reference assets (.blp, .artdef, .dds, etc)
   - workdir/notes
     - Notes created by the agent to document progress and investigation work
+    - Do not write to any other markdown files in this project
   - workdir/scripts
     - Scripts for investigation and in-progress work
     - Prefer modifying an existing script to creating a new one
   - workdir/testdata
-    - Reference .dds files for tests
+    - Reference extracted assets for tests
     - Do not write to this directory
   - workdir/tmp
     - Put temporary files here such as extracted assets
 - Never delete files, only list the relevant scripts so I can run them myself
 - Use British spelling
 - Don't use rg, use grep
-- Do not run Python scripts; run TypeScript files from this project or command line utilities only
+- Do not run Perl or Python scripts; run TypeScript files from this project or command line utilities only
 - If you use any external references for BLP files, remember this project is only for extracting Civ 6 BLP files. Civ 7 uses a newer version of BLP files that this project does not need to handle, but documentation for Civ 7 BLP files may be useful for reference.
 - Don't use `npx tsx`. Node 24 supports TypeScript so you can just use `node` to run TypeScript files.

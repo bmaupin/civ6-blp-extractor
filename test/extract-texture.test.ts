@@ -8,13 +8,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { extractTextureByName } from '../extract-primary-texture.ts';
+import { extractTextureByName } from '../extract-texture.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const projectRoot = path.resolve(__dirname, '..');
 
-const outputDir = '/tmp/civ6-blp-extractor/test-output';
+const blpPath = path.join(projectRoot, 'workdir/assets/leader_amanitore.blp');
+const extractorPath = path.join(projectRoot, 'extract-texture.ts');
+const scratchDir = path.join(projectRoot, 'workdir/tmp');
+
+function makeOutputDir(): string {
+  fs.mkdirSync(scratchDir, { recursive: true });
+  return fs.mkdtempSync(path.join(scratchDir, 'test-extract-texture-'));
+}
 
 function readFile(filePath: string): Buffer {
   assert.ok(fs.existsSync(filePath), `Missing file: ${filePath}`);
@@ -39,7 +46,7 @@ function runExactMatchExtractionTest(
   const sourceBlpPath = path.resolve(projectRoot, sourceBlpRelativePath);
   const referencePath = path.resolve(projectRoot, referenceRelativePath);
 
-  const result = extractTextureByName(sourceBlpPath, textureName, outputDir);
+  const result = extractTextureByName(sourceBlpPath, textureName, makeOutputDir());
   const extractedPath = result.outputPath;
   const extracted = readFile(extractedPath);
   const reference = readFile(referencePath);
@@ -59,12 +66,11 @@ function runExactMatchExtractionTest(
 }
 
 test('lists all 76 BigData assets in leader_amanitore.blp', () => {
-  const blpPath = path.join(projectRoot, 'workdir/assets/leader_amanitore.blp');
   assert.ok(fs.existsSync(blpPath), `Missing fixture: ${blpPath}`);
 
   const stdout = execFileSync(
     process.execPath,
-    [path.join(projectRoot, 'extract-primary-texture.ts'), blpPath, '--list'],
+    [extractorPath, blpPath, '--list'],
     { encoding: 'utf8' },
   );
   assert.match(stdout, /^\s*BigData count: 76$/m);
@@ -127,6 +133,43 @@ test('lists all 76 BigData assets in leader_amanitore.blp', () => {
     assets.filter(({ name }) => name === 'ResultVB').map(({ index, type }) => [index, type]),
     [[67, 'VertexBuffer'], [71, 'VertexBuffer'], [75, 'VertexBuffer']],
   );
+});
+
+test('extracts Cornea_AO at BigData index 0 with its original BC4 payload', () => {
+  const outputDir = makeOutputDir();
+  execFileSync(process.execPath, [extractorPath, blpPath, '0', outputDir]);
+
+  const dds = readFile(path.join(outputDir, 'Cornea_AO.dds'));
+  assert.equal(dds.toString('ascii', 0, 4), 'DDS ');
+  assert.equal(dds.readUInt32LE(12), 128);
+  assert.equal(dds.readUInt32LE(16), 128);
+  assert.equal(dds.readUInt32LE(28), 6);
+  assert.equal(dds.toString('ascii', 84, 88), 'DX10');
+  assert.equal(dds.readUInt32LE(128), 80); // BC4_UNORM
+
+  const payload = getDdsPayload(dds);
+  const offset = 0x181c00;
+  assert.equal(payload.length, 10920);
+  assert.ok(payload.equals(readFile(blpPath).subarray(offset, offset + 10920)));
+});
+
+test('extracts by name at the BigData index, not the texture array index', () => {
+  const result = extractTextureByName(blpPath, 'AMANITORESKIN_TRANSLUCENCY.DDS', makeOutputDir());
+  assert.equal(result.textureIndex, 2);
+  assert.equal(path.basename(result.outputPath), 'amanitoreskin_translucency.dds');
+  const payload = getDdsPayload(readFile(result.outputPath));
+  const offset = 0x184800;
+  assert.equal(payload.length, 0x2aaa8);
+  assert.ok(payload.equals(readFile(blpPath).subarray(offset, offset + payload.length)));
+});
+
+test('rejects a blob index without creating an output file', () => {
+  const outputDir = makeOutputDir();
+  assert.throws(
+    () => execFileSync(process.execPath, [extractorPath, blpPath, '1', outputDir], { stdio: 'pipe' }),
+    /BigData entry 1 is a Blob, not a texture/,
+  );
+  assert.deepEqual(fs.readdirSync(outputDir), []);
 });
 
 // test('extracts SV_TerrainMountain_Tundra_FOW_06 payload as exact match', () => {

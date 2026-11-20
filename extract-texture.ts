@@ -1,23 +1,4 @@
-/**
- * Extract primary (mip 0) texture from Civ 6 BLP file
- *
- * Goal: Extract SV_Sprites_HillsDesert_Color_1 from strategicview_terrainsprites.blp
- * and match the reference 256x256 uncompressed RGBA image
- *
- * What we know:
- * - Reference: 256x256, 9 mipmaps, uncompressed RGBA (4 bytes/pixel)
- * - Extracted (asset_00.dds): 256x256, 7 mipmaps, BC3/DXT5 compressed
- * - BC3 stores 4x4 pixel blocks in 16 bytes
- * - 256x256 BC3 main mip = (256/4) * (256/4) * 16 = 64 * 64 * 16 = 65,536 bytes
- * - 7 mipmaps BC3 total = 65536 + 16384 + 4096 + 1024 + 256 + 64 + 16 = 87,376 bytes
- * - Extracted DDS = 128 bytes (DDS header) + 87,376 = 87,504 bytes ✓
- *
- * Strategy:
- * 1. Find BC3 texture data in BigData section
- * 2. Extract just the first 65,536 bytes (main mip only)
- * 3. Decompress BC3 to RGBA (we'll need a BC3 decoder or external tool)
- * 4. Save as uncompressed DDS to compare with reference
- */
+/** List Civ VI BLP assets and extract stored texture mip levels as DDS. */
 
 import fs from 'fs';
 import path from 'path';
@@ -394,10 +375,9 @@ const bigDataEntryTypes = [
   'StructuredBuffer',
 ] as const;
 
-type BigDataAsset = {
-  type: (typeof bigDataEntryTypes)[number];
-  name: string;
-};
+type BigDataAsset =
+  | { type: 'Texture'; name: string; texture: TextureEntry }
+  | { type: Exclude<(typeof bigDataEntryTypes)[number], 'Texture'>; name: string };
 
 function readPackageAssets(
   packageData: Buffer,
@@ -405,7 +385,6 @@ function readPackageAssets(
 ): BigDataAsset[] | null {
   const dependencyType = 'BLP::BigDataDependency\0';
   const allocationSize = 40;
-  const alignment = 16;
   // In these packages, the last string in the type stripe is immediately
   // followed by the 40-byte allocation records for the asset package.
   const typeOffset = packageData.lastIndexOf(dependencyType);
@@ -487,7 +466,24 @@ function readPackageAssets(
     const name = string && length > 0 && length < string.length - 8 && string[8 + length] === 0
       ? string.toString('utf8', 8, 8 + length)
       : '';
-    assets.push({ type, name });
+    if (type === 'Texture') {
+      if (stride !== 104) return null;
+      const record = entries.subarray(index * stride, (index + 1) * stride);
+      // This Civ VI record stores the dimensions and mip count of the payload directly.
+      const texture: TextureEntry = {
+        name,
+        offset: Number(record.readBigUInt64LE(32)),
+        size: record.readUInt32LE(40),
+        format: record.readUInt16LE(88),
+        width: record.readUInt16LE(90),
+        height: record.readUInt16LE(92),
+        mips: record.readUInt16LE(98),
+        droppedMips: 0,
+      };
+      assets.push({ type, name, texture });
+    } else {
+      assets.push({ type, name });
+    }
   }
   return assets;
 }
@@ -503,7 +499,7 @@ function getBigDataAssets(buffer: Buffer, header: BLPHeader): BigDataAsset[] {
 
   const textures = getTextureEntries(buffer, header);
   if (textures.length === header.bigDataCount) {
-    return textures.map(({ name }) => ({ type: 'Texture', name }));
+    return textures.map((texture) => ({ type: 'Texture', name: texture.name, texture }));
   }
   return [];
 }
@@ -698,59 +694,22 @@ export function extractTextureByName(
     throw new Error(`File not found: ${blpPath}`);
   }
 
-  if (!fs.existsSync(outputDir)) {
-    fs.mkdirSync(outputDir, { recursive: true });
-  }
-
   const buffer = fs.readFileSync(blpPath);
   const header = parseBLPHeader(buffer);
-
-  const normalisedTarget = targetTextureName.toLowerCase();
-  const targetWithoutExt = normalisedTarget.endsWith('.dds')
-    ? normalisedTarget.slice(0, -4)
-    : normalisedTarget;
-
-  let textureIndex = -1;
-  for (let i = 0; i < header.bigDataCount; i++) {
-    const guessedName = getTextureNameByIndex(
-      buffer,
-      header,
-      i,
-      blpPath,
-    ).toLowerCase();
-    const guessedWithoutExt = guessedName.endsWith('.dds')
-      ? guessedName.slice(0, -4)
-      : guessedName;
-    if (
-      guessedName === normalisedTarget ||
-      guessedWithoutExt === targetWithoutExt
-    ) {
-      textureIndex = i;
-      break;
-    }
-  }
-
-  if (textureIndex < 0) {
+  const assets = getBigDataAssets(buffer, header);
+  const normaliseName = (name: string) => name.toLowerCase().replace(/\.dds$/, '');
+  const target = normaliseName(targetTextureName);
+  const textureIndex = assets.findIndex(
+    (asset) => asset.type === 'Texture' && normaliseName(asset.name) === target,
+  );
+  const asset = assets[textureIndex];
+  if (asset?.type !== 'Texture') {
     throw new Error(
       `Texture not found in metadata: ${targetTextureName} (${path.basename(blpPath)})`,
     );
   }
 
-  const textureName = getTextureNameByIndex(
-    buffer,
-    header,
-    textureIndex,
-    blpPath,
-  );
-
-  return extractBC3Texture(
-    buffer,
-    header,
-    textureIndex,
-    outputDir,
-    textureName,
-    null,
-  );
+  return writeTextureDDS(buffer, header, textureIndex, outputDir, asset.texture);
 }
 
 function computeTextureSize(
@@ -781,60 +740,32 @@ function computeTextureSize(
 /**
  * Extract texture payload from BigData as DDS using TextureEntry metadata.
  */
-function extractBC3Texture(
+function writeTextureDDS(
   buffer: Buffer,
   header: BLPHeader,
   textureIndex: number,
   outputDir: string,
-  textureName: string,
-  textureEntry?: TextureEntry | null,
+  entry: TextureEntry,
 ): ExtractionResult {
-  if (header.bigDataCount === 0) {
-    throw new Error('No BigData section in this BLP');
-  }
-
-  if (textureIndex >= header.bigDataCount) {
-    throw new Error(
-      `Texture index ${textureIndex} out of range (max ${header.bigDataCount - 1})`,
-    );
-  }
-
-  let entry = textureEntry || null;
-  if (!entry) {
-    const entries = getTextureEntries(buffer, header);
-    entry = entries[textureIndex] || null;
-  }
-
-  // Fallback for files where TextureEntry parsing fails.
-  const fallbackAssetSize = 87552;
-  const fallbackPayloadSize = 87376;
-  const fallbackWidth = 256;
-  const fallbackHeight = 256;
-  const fallbackMips = 7;
-  const fallbackFormat = 77;
-
-  const format = entry?.format ?? fallbackFormat;
+  const textureName = entry.name || `texture_${textureIndex}`;
+  const format = entry.format;
   const formatInfo = DXGI_FORMATS[format];
   const blockBytes = formatInfo?.blockBytes;
   const bytesPerPixel = formatInfo?.bytesPerPixel;
 
-  const width = entry
-    ? Math.max(1, entry.width >> entry.droppedMips)
-    : fallbackWidth;
-  const height = entry
-    ? Math.max(1, entry.height >> entry.droppedMips)
-    : fallbackHeight;
-  const mipCount = entry
-    ? Math.max(1, entry.mips - entry.droppedMips)
-    : fallbackMips;
+  const width = Math.max(1, Math.floor(entry.width / 2 ** entry.droppedMips));
+  const height = Math.max(1, Math.floor(entry.height / 2 ** entry.droppedMips));
+  const mipCount = entry.mips - entry.droppedMips;
+  if (entry.width === 0 || entry.height === 0 || mipCount < 1 ||
+      mipCount > Math.floor(Math.log2(Math.max(width, height))) + 1) {
+    throw new Error(`Invalid dimensions or mip count for texture ${textureIndex}`);
+  }
 
-  const payloadOffset = entry
-    ? header.bigDataOffset + entry.offset
-    : header.bigDataOffset + textureIndex * fallbackAssetSize;
-  const payloadSize = entry?.size ?? fallbackPayloadSize;
-
-  if (payloadOffset + payloadSize > buffer.length) {
-    throw new Error(`Texture ${textureIndex} would read beyond file end`);
+  const payloadOffset = header.bigDataOffset + entry.offset;
+  const payloadSize = entry.size;
+  if (!Number.isSafeInteger(payloadOffset) || payloadOffset < header.bigDataOffset ||
+      payloadSize === 0 || payloadOffset + payloadSize > buffer.length) {
+    throw new Error(`Invalid payload range for texture ${textureIndex}`);
   }
 
   const payload = buffer.subarray(payloadOffset, payloadOffset + payloadSize);
@@ -875,13 +806,12 @@ function extractBC3Texture(
   );
   const ddsFile = Buffer.concat([ddsHeader, payload]);
 
-  // Save BC3 compressed version with proper name
-  const outputFileName = textureName.endsWith('.dds')
-    ? textureName
-    : `${textureName}.dds`;
-  const bc3Path = path.join(outputDir, outputFileName);
-  fs.writeFileSync(bc3Path, ddsFile);
-  console.log(`  Saved BC3 DDS: ${bc3Path}`);
+  const fileName = path.basename(textureName.replaceAll('\\', '/'));
+  const outputFileName = /\.dds$/i.test(fileName) ? fileName : `${fileName}.dds`;
+  const outputPath = path.join(outputDir, outputFileName);
+  fs.mkdirSync(outputDir, { recursive: true });
+  fs.writeFileSync(outputPath, ddsFile);
+  console.log(`  Saved DDS: ${outputPath}`);
 
   return {
     success: true,
@@ -892,7 +822,7 @@ function extractBC3Texture(
     height,
     bc3DataSize: payload.length,
     mainMipSize: mainMipSize,
-    outputPath: bc3Path,
+    outputPath,
   };
 }
 
@@ -985,25 +915,15 @@ async function main() {
 
   if (positionalArgs.length < 1) {
     console.log(
-      'Usage: node extract-primary-texture.ts <blp-file> [texture-index] [output-dir] [--list|-l]',
+      'Usage: node extract-texture.ts <blp-file> [BigData-index] [output-dir] [--list|-l]',
     );
-    console.log('');
-    console.log('Example:');
-    console.log(
-      '  node extract-primary-texture.ts workdir/strategicview_terrainsprites.blp 0 workdir/output',
-    );
-    console.log(
-      '  node extract-primary-texture.ts workdir/strategicview_terrainsprites.blp --list',
-    );
-    console.log('');
-    console.log('Texture indices (based on analysis):');
-    console.log('  0 = SV_Sprites_HillsDesert_Color_1.dds');
-    console.log('  1 = SV_Sprites_HillsDesert_Color_2.dds');
+    console.log('Use --list to find the BigData index of a texture.');
     process.exit(1);
   }
 
   const blpPath = positionalArgs[0]!;
-  const textureIndex = positionalArgs[1] ? parseInt(positionalArgs[1], 10) : 0;
+  const indexArg = positionalArgs[1] ?? '0';
+  const textureIndex = Number(indexArg);
   const outputDir = positionalArgs[2] || './output';
 
   if (!fs.existsSync(blpPath)) {
@@ -1011,9 +931,9 @@ async function main() {
     process.exit(1);
   }
 
-  if (!listOnly && (Number.isNaN(textureIndex) || textureIndex < 0)) {
+  if (!listOnly && (!/^\d+$/.test(indexArg) || !Number.isSafeInteger(textureIndex))) {
     console.error(
-      `Invalid texture index: ${positionalArgs[1]}. Expected a non-negative integer.`,
+      `Invalid BigData index: ${indexArg}. Expected a non-negative integer.`,
     );
     process.exit(1);
   }
@@ -1043,36 +963,19 @@ async function main() {
     return;
   }
 
-  if (!fs.existsSync(outputDir)) {
-    fs.mkdirSync(outputDir, { recursive: true });
+  if (header.bigDataCount === 0) throw new Error('No BigData section in this BLP');
+  if (textureIndex >= header.bigDataCount) {
+    throw new Error(`BigData index ${textureIndex} out of range (max ${header.bigDataCount - 1})`);
   }
-  const textureEntries = getTextureEntries(buffer, header);
-  if (textureEntries.length > 0) {
-    console.log(`  Parsed texture entries: ${textureEntries.length}`);
+  const assets = getBigDataAssets(buffer, header);
+  const asset = assets[textureIndex];
+  if (!asset) throw new Error('Unable to read the BigData asset table');
+  if (asset.type !== 'Texture') {
+    throw new Error(`BigData entry ${textureIndex} is a ${asset.type}, not a texture`);
   }
 
-  // Get the proper texture name from metadata
-  const metadataEntry = textureEntries[textureIndex] || null;
-  const textureName =
-    metadataEntry?.name ||
-    getTextureNameByIndex(buffer, header, textureIndex, blpPath);
-
-  const result = extractBC3Texture(
-    buffer,
-    header,
-    textureIndex,
-    outputDir,
-    textureName,
-    metadataEntry,
-  );
-
-  console.log(`\n✅ Extraction complete!`);
-  console.log(`\nTo decompress BC3 to RGBA for comparison:`);
-  console.log(`  # Install NVIDIA Texture Tools if not already installed`);
-  console.log(`  # Ubuntu/Debian: sudo apt install libnvtt-bin`);
-  console.log(`  nvdecompress ${result.outputPath} output_rgba.dds`);
-  console.log(`\nOr use ImageMagick:`);
-  console.log(`  convert ${result.outputPath} output_rgba.png`);
+  writeTextureDDS(buffer, header, textureIndex, outputDir, asset.texture);
+  console.log('\n✅ Extraction complete!');
 }
 
 const isDirectRun =
