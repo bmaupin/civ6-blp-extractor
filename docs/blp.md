@@ -2,12 +2,14 @@
 
 #### Civ 6 BLP files
 
-- https://civ6.fandom.com/wiki/BLP
-  - Contains information on Header, Package Headers, Pointer Fixup, Type Information, Strings
+- [Information on Header, Package Headers, Pointer Fixup, Type Information, Strings](https://civ6.fandom.com/wiki/BLP)
+- [Script for extracting leader images from BLP files](https://github.com/flat-arther/Civ-VI-Accessibility-Integration/blob/HEAD/scripts/Extract-LeaderImages.py)
+- [CIVBLP texture packages: extracting the game's UI icons](https://github.com/MalTeeez/civ-6-map-viewer/blob/HEAD/docs/blp-icon-extraction.md)
+- [Tools for generating BLP textures](https://github.com/Kocmoca/Civ6TextureTools)
 
 #### Civ 7 BLP files
 
-Civ 7 uses a newer version of the BLP package format
+Civ 7 uses a newer version of the BLP package format; these are only for reference
 
 - https://github.com/ghost-ng/blp-studio/wiki/BLP-101
   - This page explains what BLP files are, how they relate to SHARED_DATA and the Civilization VII game engine, and how assets flow from disk into the running game.
