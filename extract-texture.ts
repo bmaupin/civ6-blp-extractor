@@ -384,6 +384,130 @@ function getTextureEntries(buffer: Buffer, header: BLPHeader): TextureEntry[] {
   }
 }
 
+const bigDataEntryTypes = [
+  'VertexBuffer',
+  'IndexBuffer',
+  'Texture',
+  'Animation',
+  'Blob',
+  'TBuffer',
+  'StructuredBuffer',
+] as const;
+
+type BigDataAsset = {
+  type: (typeof bigDataEntryTypes)[number];
+  name: string;
+};
+
+function readPackageAssets(
+  packageData: Buffer,
+  count: number,
+): BigDataAsset[] | null {
+  const dependencyType = 'BLP::BigDataDependency\0';
+  const allocationSize = 40;
+  const alignment = 16;
+  // In these packages, the last string in the type stripe is immediately
+  // followed by the 40-byte allocation records for the asset package.
+  const typeOffset = packageData.lastIndexOf(dependencyType);
+  if (typeOffset < 0) return null;
+  const tableOffset = typeOffset + dependencyType.length;
+  const allocations: AllocationEntry[] = [];
+  for (
+    let pos = tableOffset;
+    pos + allocationSize <= packageData.length;
+    pos += allocationSize
+  ) {
+    const stripeIndex = packageData[pos]!;
+    const size = packageData.readUInt32LE(pos + 12);
+    if (size === 0) break;
+    allocations.push({
+      index: allocations.length,
+      stripeIndex,
+      byteOffset: packageData.readUInt32LE(pos + 8),
+      size,
+      elementCount: packageData.readUInt32LE(pos + 16),
+      userData: packageData.readBigUInt64LE(pos + 24),
+      typeNamePtr: packageData.readBigUInt64LE(pos + 32),
+    });
+  }
+
+  const last = allocations.at(-1);
+  if (last?.stripeIndex !== 1 || last.size !== dependencyType.length) return null;
+  const typeStripe = typeOffset - last.byteOffset;
+  const dataSize = allocations.reduce((end, alloc) =>
+    alloc.stripeIndex === 0 ? Math.max(end, alloc.byteOffset + alloc.size) : end,
+  0);
+  const dataStripe = typeStripe - dataSize;
+  if (dataStripe < 0 || dataSize === 0) return null;
+
+  function allocationData(alloc: AllocationEntry): Buffer | null {
+    const base = alloc.stripeIndex === 0 ? dataStripe : typeStripe;
+    const end = alloc.stripeIndex === 0 ? typeStripe : tableOffset;
+    const start = base + alloc.byteOffset;
+    return start + alloc.size <= end
+      ? packageData.subarray(start, start + alloc.size)
+      : null;
+  }
+
+  function typeOf(alloc: AllocationEntry): string {
+    const typeAlloc = resolveAllocation(alloc.typeNamePtr, allocations);
+    if (!typeAlloc || typeAlloc.stripeIndex !== 1) return '';
+    const text = allocationData(typeAlloc);
+    return text?.at(-1) === 0 ? text.toString('ascii', 0, -1 + text.length) : '';
+  }
+
+  const dependencies = allocations.find((alloc) =>
+    alloc.stripeIndex === 0 && typeOf(alloc) === 'BLP::BigDataDependency',
+  );
+  if (!dependencies || dependencies.elementCount !== count || dependencies.size !== count * 8) {
+    return null;
+  }
+  const records = allocationData(dependencies);
+  if (!records) return null;
+
+  const arrays = bigDataEntryTypes.map((type) => allocations.find((alloc) =>
+    alloc.stripeIndex === 0 && typeOf(alloc) === `BLP::${type}Entry`,
+  ));
+  const assets: BigDataAsset[] = [];
+  for (let pos = 0; pos < records.length; pos += 8) {
+    const typeId = records.readUInt32LE(pos);
+    const index = records.readUInt32LE(pos + 4);
+    const type = bigDataEntryTypes[typeId];
+    const array = arrays[typeId];
+    if (!type || !array || index >= array.elementCount) return null;
+    const stride = array.size / array.elementCount;
+    const entries = allocationData(array);
+    if (!entries || !Number.isInteger(stride) || stride < 16) return null;
+    const ptr = entries.readBigUInt64LE(index * stride + 8);
+    const nameAlloc = resolveAllocation(ptr, allocations);
+    const string = nameAlloc && nameAlloc.stripeIndex === 0 && typeOf(nameAlloc) === 'char'
+      ? allocationData(nameAlloc)
+      : null;
+    const length = string && string.length >= 9 ? string.readUInt32LE(4) : 0;
+    const name = string && length > 0 && length < string.length - 8 && string[8 + length] === 0
+      ? string.toString('utf8', 8, 8 + length)
+      : '';
+    assets.push({ type, name });
+  }
+  return assets;
+}
+
+function getBigDataAssets(buffer: Buffer, header: BLPHeader): BigDataAsset[] {
+  if (header.bigDataCount === 0) return [];
+  const packageData = buffer.subarray(
+    header.packageDataOffset,
+    header.packageDataOffset + header.packageDataSize,
+  );
+  const assets = readPackageAssets(packageData, header.bigDataCount);
+  if (assets) return assets;
+
+  const textures = getTextureEntries(buffer, header);
+  if (textures.length === header.bigDataCount) {
+    return textures.map(({ name }) => ({ type: 'Texture', name }));
+  }
+  return [];
+}
+
 function hasMetadataLikePrefix(name: string): boolean {
   // Common metadata/member-name prefixes observed in package strings
   if (/^m_/i.test(name)) return true;
@@ -894,41 +1018,37 @@ async function main() {
     process.exit(1);
   }
 
-  if (!fs.existsSync(outputDir)) {
-    fs.mkdirSync(outputDir, { recursive: true });
-  }
-
-  console.log(`\n📦 Extracting texture from: ${path.basename(blpPath)}`);
+  const action = listOnly ? 'Listing assets in' : 'Extracting texture from';
+  console.log(`\n📦 ${action}: ${path.basename(blpPath)}`);
 
   const buffer = fs.readFileSync(blpPath);
   const header = parseBLPHeader(buffer);
-  const textureEntries = getTextureEntries(buffer, header);
 
   console.log(`\nBLP Info:`);
   console.log(`  Magic: ${header.magic}`);
   console.log(`  File size: ${header.fileSize} bytes`);
   console.log(`  BigData offset: ${header.bigDataOffset}`);
   console.log(`  BigData count: ${header.bigDataCount}`);
-  if (textureEntries.length > 0) {
-    console.log(`  Parsed texture entries: ${textureEntries.length}`);
-  }
-
   if (listOnly) {
-    console.log('\nAsset names:');
-    for (let i = 0; i < header.bigDataCount; i++) {
-      const metadataName = textureEntries[i]?.name;
-      const name =
-        metadataName && metadataName.length > 0
-          ? metadataName
-          : getTextureNameByIndex(buffer, header, i, blpPath);
-      console.log(`  ${i.toString().padStart(3, ' ')}: ${name}`);
-    }
-
+    const assets = getBigDataAssets(buffer, header);
+    console.log('\nBigData assets:');
     if (header.bigDataCount === 0) {
       console.log('  (No assets found in BigData)');
+    } else if (assets.length === 0) {
+      throw new Error('Unable to read the BigData asset table');
     }
-
+    for (const [index, { type, name }] of assets.entries()) {
+      console.log(`  ${index.toString().padStart(3, ' ')}: [${type}] ${name || '(unnamed)'}`);
+    }
     return;
+  }
+
+  if (!fs.existsSync(outputDir)) {
+    fs.mkdirSync(outputDir, { recursive: true });
+  }
+  const textureEntries = getTextureEntries(buffer, header);
+  if (textureEntries.length > 0) {
+    console.log(`  Parsed texture entries: ${textureEntries.length}`);
   }
 
   // Get the proper texture name from metadata
