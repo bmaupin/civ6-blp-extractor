@@ -392,12 +392,15 @@ function readPackageAssets(
   count: number,
 ): BigDataAsset[] | null {
   const dependencyType = 'BLP::BigDataDependency\0';
+  const entryMapType = 'BLP::Package::EntryMap\0';
+  const hasDependencies = packageData.includes(dependencyType);
+  const lastType = hasDependencies ? dependencyType : entryMapType;
   const allocationSize = 40;
   // In these packages, the last string in the type stripe is immediately
   // followed by the 40-byte allocation records for the asset package.
-  const typeOffset = packageData.lastIndexOf(dependencyType);
+  const typeOffset = packageData.lastIndexOf(lastType);
   if (typeOffset < 0) return null;
-  const tableOffset = typeOffset + dependencyType.length;
+  const tableOffset = typeOffset + lastType.length;
   const allocations: AllocationEntry[] = [];
   for (
     let pos = tableOffset;
@@ -419,7 +422,7 @@ function readPackageAssets(
   }
 
   const last = allocations.at(-1);
-  if (last?.stripeIndex !== 1 || last.size !== dependencyType.length) return null;
+  if (last?.stripeIndex !== 1 || last.size !== lastType.length) return null;
   const typeStripe = typeOffset - last.byteOffset;
   const dataSize = allocations.reduce((end, alloc) =>
     alloc.stripeIndex === 0 ? Math.max(end, alloc.byteOffset + alloc.size) : end,
@@ -443,25 +446,48 @@ function readPackageAssets(
     return text?.at(-1) === 0 ? text.toString('ascii', 0, -1 + text.length) : '';
   }
 
-  const dependencies = allocations.find((alloc) =>
-    alloc.stripeIndex === 0 && typeOf(alloc) === 'BLP::BigDataDependency',
-  );
-  if (!dependencies || dependencies.elementCount !== count || dependencies.size !== count * 8) {
-    return null;
-  }
-  const records = allocationData(dependencies);
-  if (!records) return null;
+  const entriesToRead: { type: (typeof bigDataEntryTypes)[number]; array: AllocationEntry; index: number }[] = [];
+  if (hasDependencies) {
+    const dependencies = allocations.find((alloc) =>
+      alloc.stripeIndex === 0 && typeOf(alloc) === 'BLP::BigDataDependency',
+    );
+    if (!dependencies || dependencies.elementCount !== count || dependencies.size !== count * 8) {
+      return null;
+    }
+    const records = allocationData(dependencies);
+    if (!records) return null;
 
-  const arrays = bigDataEntryTypes.map((type) => allocations.find((alloc) =>
-    alloc.stripeIndex === 0 && typeOf(alloc) === `BLP::${type}Entry`,
-  ));
+    const arrays = bigDataEntryTypes.map((type) => allocations.find((alloc) =>
+      alloc.stripeIndex === 0 && typeOf(alloc) === `BLP::${type}Entry`,
+    ));
+    for (let pos = 0; pos < records.length; pos += 8) {
+      const typeId = records.readUInt32LE(pos);
+      const index = records.readUInt32LE(pos + 4);
+      const type = bigDataEntryTypes[typeId];
+      const array = arrays[typeId];
+      if (!type || !array || index >= array.elementCount) return null;
+      entriesToRead.push({ type, array, index });
+    }
+  } else {
+    const records: ((typeof entriesToRead)[number] & { offset: bigint })[] = [];
+    for (const array of allocations) {
+      if (array.stripeIndex !== 0) continue;
+      const typeName = typeOf(array);
+      if (typeName !== 'BLP::TextureEntry' && typeName !== 'BLP::TBufferEntry') continue;
+      const type = typeName === 'BLP::TextureEntry' ? 'Texture' : 'TBuffer';
+      const stride = type === 'Texture' ? 104 : 72;
+      const data = allocationData(array);
+      if (!data || data.length !== stride * array.elementCount) return null;
+      for (let index = 0; index < array.elementCount; index++) {
+        records.push({ type, array, index, offset: data.readBigUInt64LE(index * stride + 32) });
+      }
+    }
+    if (records.length !== count) return null;
+    records.sort((first, second) => first.offset < second.offset ? -1 : Number(first.offset > second.offset));
+    for (const record of records) entriesToRead.push(record);
+  }
   const assets: BigDataAsset[] = [];
-  for (let pos = 0; pos < records.length; pos += 8) {
-    const typeId = records.readUInt32LE(pos);
-    const index = records.readUInt32LE(pos + 4);
-    const type = bigDataEntryTypes[typeId];
-    const array = arrays[typeId];
-    if (!type || !array || index >= array.elementCount) return null;
+  for (const { type, array, index } of entriesToRead) {
     const stride = array.size / array.elementCount;
     const entries = allocationData(array);
     if (!entries || !Number.isInteger(stride) || stride < 16) return null;

@@ -137,6 +137,28 @@ test('lists all 76 BigData assets in leader_amanitore.blp', () => {
   );
 });
 
+test('lists all 62 BigData assets in nubia_icons.blp without a dependency table', () => {
+  const iconsPath = path.join(projectRoot, 'workdir/assets/nubia_icons.blp');
+  const stdout = execFileSync(
+    process.execPath,
+    [extractorPath, '--list', iconsPath],
+    { encoding: 'utf8' },
+  );
+  assert.match(stdout, /^\s*BigData count: 62$/m);
+
+  const rows = stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => /^\d+:/.test(line));
+  assert.equal(rows.length, 62);
+  assert.deepEqual(rows.slice(0, 3), [
+    '0: [Texture] Page_0',
+    '1: [Texture] Page_1',
+    '2: [TBuffer] NubiaScenario_Civics128',
+  ]);
+  for (const [index, row] of rows.entries()) {
+    if (index >= 2) assert.match(row, new RegExp(`^${index}: \\[TBuffer\\] (?!\\(unnamed\\)$).+$`));
+  }
+  assert.equal(rows.at(-1), '61: [TBuffer] NubiaScenario_CivSymbols55');
+});
+
 test('extracts Cornea_AO at BigData index 0 with its original BC4 payload', () => {
   const outputDir = makeOutputDir();
   execFileSync(process.execPath, [extractorPath, blpPath, '0', outputDir]);
