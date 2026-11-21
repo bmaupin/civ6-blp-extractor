@@ -162,6 +162,31 @@ export const DXGI_FORMATS: Record<
   99: { name: 'BC7_UNORM_SRGB', blockBytes: 16 },
 };
 
+export function computeTextureSize(
+  width: number,
+  height: number,
+  mipCount: number,
+  blockBytes?: number,
+  bytesPerPixel?: number,
+): number {
+  let total = 0;
+
+  for (let mip = 0; mip < mipCount; mip++) {
+    const mw = Math.max(1, width >> mip);
+    const mh = Math.max(1, height >> mip);
+
+    if (blockBytes) {
+      const bw = Math.max(1, Math.ceil(mw / 4));
+      const bh = Math.max(1, Math.ceil(mh / 4));
+      total += bw * bh * blockBytes;
+    } else if (bytesPerPixel) {
+      total += mw * mh * bytesPerPixel;
+    }
+  }
+
+  return total;
+}
+
 /**
  * Parse BLP header from buffer
  */
