@@ -375,9 +375,16 @@ const bigDataEntryTypes = [
   'StructuredBuffer',
 ] as const;
 
+type RawBigDataAsset = {
+  type: 'Blob' | 'Animation' | 'StructuredBuffer' | 'IndexBuffer' | 'VertexBuffer';
+  name: string;
+  payload: { offset: bigint; size: number } | null;
+};
+
 type BigDataAsset =
   | { type: 'Texture'; name: string; texture: TextureEntry }
-  | { type: Exclude<(typeof bigDataEntryTypes)[number], 'Texture'>; name: string };
+  | RawBigDataAsset
+  | { type: Exclude<(typeof bigDataEntryTypes)[number], 'Texture' | RawBigDataAsset['type']>; name: string };
 
 function readPackageAssets(
   packageData: Buffer,
@@ -481,6 +488,15 @@ function readPackageAssets(
         droppedMips: 0,
       };
       assets.push({ type, name, texture });
+    } else if (type === 'Blob' || type === 'Animation' || type === 'StructuredBuffer' ||
+      type === 'IndexBuffer' || type === 'VertexBuffer') {
+      const start = index * stride;
+      const expectedStride = type === 'Blob' || type === 'Animation' ? 64 : 72;
+      const payload = stride === expectedStride ? {
+        offset: entries.readBigUInt64LE(start + 32),
+        size: entries.readUInt32LE(start + 40),
+      } : null;
+      assets.push({ type, name, payload });
     } else {
       assets.push({ type, name });
     }
@@ -908,6 +924,33 @@ function buildDDSHeaderDX10(
   return header;
 }
 
+function writeRawAsset(
+  buffer: Buffer,
+  header: BLPHeader,
+  index: number,
+  outputDir: string,
+  asset: RawBigDataAsset,
+): void {
+  const kind = asset.type.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
+  if (!asset.payload) throw new Error(`Unsupported record layout for ${kind} ${index}`);
+  const { offset, size } = asset.payload;
+  const start = BigInt(header.bigDataOffset) + offset;
+  const end = start + BigInt(size);
+  if (size === 0 || end > BigInt(buffer.length)) {
+    throw new Error(`Invalid payload range for ${kind} ${index}`);
+  }
+
+  const prefix = kind.replaceAll(' ', '_');
+  const extension = asset.type === 'Animation' ? 'fgx' : 'bin';
+  const outputName = `${prefix}_${index}.${extension}`;
+  const outputPath = path.join(outputDir, outputName);
+  fs.mkdirSync(outputDir, { recursive: true });
+  fs.writeFileSync(outputPath, buffer.subarray(Number(start), Number(end)));
+  console.log(`\n${asset.type} ${index}: ${asset.name || '(unnamed)'}`);
+  console.log(`  Payload size: ${size} bytes`);
+  console.log(`  Saved raw ${kind}: ${outputPath}`);
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const listOnly = args.includes('--list') || args.includes('-l');
@@ -917,7 +960,11 @@ async function main() {
     console.log(
       'Usage: node extract-texture.ts <blp-file> [BigData-index] [output-dir] [--list|-l]',
     );
-    console.log('Use --list to find the BigData index of a texture.');
+    console.log('Use --list to find the BigData index. Textures are saved as DDS.');
+    console.log(
+      'Raw outputs: blob_<index>.bin, animation_<index>.fgx, structured_buffer_<index>.bin, ' +
+      'index_buffer_<index>.bin, vertex_buffer_<index>.bin.',
+    );
     process.exit(1);
   }
 
@@ -938,7 +985,7 @@ async function main() {
     process.exit(1);
   }
 
-  const action = listOnly ? 'Listing assets in' : 'Extracting texture from';
+  const action = listOnly ? 'Listing assets in' : 'Extracting asset from';
   console.log(`\n📦 ${action}: ${path.basename(blpPath)}`);
 
   const buffer = fs.readFileSync(blpPath);
@@ -970,11 +1017,13 @@ async function main() {
   const assets = getBigDataAssets(buffer, header);
   const asset = assets[textureIndex];
   if (!asset) throw new Error('Unable to read the BigData asset table');
-  if (asset.type !== 'Texture') {
-    throw new Error(`BigData entry ${textureIndex} is a ${asset.type}, not a texture`);
+  if (asset.type === 'Texture') {
+    writeTextureDDS(buffer, header, textureIndex, outputDir, asset.texture);
+  } else if ('payload' in asset) {
+    writeRawAsset(buffer, header, textureIndex, outputDir, asset);
+  } else {
+    throw new Error(`BigData entry ${textureIndex} has unsupported asset type ${asset.type}`);
   }
-
-  writeTextureDDS(buffer, header, textureIndex, outputDir, asset.texture);
   console.log('\n✅ Extraction complete!');
 }
 
