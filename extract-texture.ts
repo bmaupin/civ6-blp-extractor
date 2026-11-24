@@ -382,10 +382,29 @@ type RawBigDataAsset = {
   payload: { offset: bigint; size: number } | null;
 };
 
+type BlockTexture = {
+  width: number;
+  height: number;
+  blockOffset: number;
+  indexOffset: number;
+  blockSize: number;
+  bytesPerIndex: number;
+};
+
+type TBufferAsset = {
+  type: 'TBuffer';
+  name: string;
+  image?: BlockTexture;
+  offset: number;
+  size: number;
+  elementCount: number;
+  format: number;
+};
+
 type BigDataAsset =
   | { type: 'Texture'; name: string; texture: TextureEntry }
   | RawBigDataAsset
-  | { type: Exclude<(typeof bigDataEntryTypes)[number], 'Texture' | RawBigDataAsset['type']>; name: string };
+  | TBufferAsset;
 
 function readPackageAssets(
   packageData: Buffer,
@@ -486,20 +505,45 @@ function readPackageAssets(
     records.sort((first, second) => first.offset < second.offset ? -1 : Number(first.offset > second.offset));
     for (const record of records) entriesToRead.push(record);
   }
-  const assets: BigDataAsset[] = [];
-  for (const { type, array, index } of entriesToRead) {
-    const stride = array.size / array.elementCount;
-    const entries = allocationData(array);
-    if (!entries || !Number.isInteger(stride) || stride < 16) return null;
-    const ptr = entries.readBigUInt64LE(index * stride + 8);
+  function readName(ptr: bigint): string {
     const nameAlloc = resolveAllocation(ptr, allocations);
     const string = nameAlloc && nameAlloc.stripeIndex === 0 && typeOf(nameAlloc) === 'char'
       ? allocationData(nameAlloc)
       : null;
     const length = string && string.length >= 9 ? string.readUInt32LE(4) : 0;
-    const name = string && length > 0 && length < string.length - 8 && string[8 + length] === 0
+    return string && length > 0 && length < string.length - 8 && string[8 + length] === 0
       ? string.toString('utf8', 8, 8 + length)
       : '';
+  }
+
+  const blockTextures = new Map<string, BlockTexture>();
+  if (entriesToRead.some(({ type }) => type === 'TBuffer')) {
+    for (const array of allocations) {
+      if (array.stripeIndex !== 0 || typeOf(array) !== 'ForgeUI::BCTexturePackageEntry') continue;
+      const data = allocationData(array);
+      const stride = 112;
+      if (!data || data.length !== stride * array.elementCount) continue;
+      for (let pos = 0; pos < data.length; pos += stride) {
+        const name = readName(data.readBigUInt64LE(pos + 56));
+        if (!name) continue;
+        blockTextures.set(name, {
+          width: data.readUInt16LE(pos + 84),
+          height: data.readUInt16LE(pos + 86),
+          blockOffset: data.readUInt32LE(pos + 96),
+          indexOffset: data.readUInt32LE(pos + 100),
+          blockSize: data.readUInt16LE(pos + 104),
+          bytesPerIndex: data.readUInt16LE(pos + 106),
+        });
+      }
+    }
+  }
+
+  const assets: BigDataAsset[] = [];
+  for (const { type, array, index } of entriesToRead) {
+    const stride = array.size / array.elementCount;
+    const entries = allocationData(array);
+    if (!entries || !Number.isInteger(stride) || stride < 16) return null;
+    const name = readName(entries.readBigUInt64LE(index * stride + 8));
     if (type === 'Texture') {
       if (stride !== 104) return null;
       const record = entries.subarray(index * stride, (index + 1) * stride);
@@ -524,8 +568,16 @@ function readPackageAssets(
         size: entries.readUInt32LE(start + 40),
       } : null;
       assets.push({ type, name, payload });
-    } else {
-      assets.push({ type, name });
+    } else if (type === 'TBuffer') {
+      if (stride !== 72) return null;
+      const start = index * stride;
+      assets.push({
+        type, name, image: blockTextures.get(name),
+        offset: Number(entries.readBigUInt64LE(start + 32)),
+        size: entries.readUInt32LE(start + 40),
+        elementCount: entries.readUInt32LE(start + 64),
+        format: entries.readUInt32LE(start + 68),
+      });
     }
   }
   return assets;
@@ -743,9 +795,13 @@ export function extractTextureByName(
   const normaliseName = (name: string) => name.toLowerCase().replace(/\.dds$/, '');
   const target = normaliseName(targetTextureName);
   const textureIndex = assets.findIndex(
-    (asset) => asset.type === 'Texture' && normaliseName(asset.name) === target,
+    (asset) => (asset.type === 'Texture' || (asset.type === 'TBuffer' && asset.image)) &&
+      normaliseName(asset.name) === target,
   );
   const asset = assets[textureIndex];
+  if (asset?.type === 'TBuffer') {
+    return writeTBufferDDS(buffer, header, textureIndex, outputDir, asset);
+  }
   if (asset?.type !== 'Texture') {
     throw new Error(
       `Texture not found in metadata: ${targetTextureName} (${path.basename(blpPath)})`,
@@ -753,6 +809,55 @@ export function extractTextureByName(
   }
 
   return writeTextureDDS(buffer, header, textureIndex, outputDir, asset.texture);
+}
+
+function writeTBufferDDS(
+  buffer: Buffer,
+  header: BLPHeader,
+  index: number,
+  outputDir: string,
+  asset: TBufferAsset,
+): ExtractionResult {
+  const { image, name, offset, size, format, elementCount } = asset;
+  if (!image || format !== 42 || size !== elementCount * 4 || size === 0) {
+    throw new Error(`Unsupported TBuffer image layout for BigData entry ${index}`);
+  }
+  const start = header.bigDataOffset + offset;
+  if (!Number.isSafeInteger(start) || start + size > buffer.length) {
+    throw new Error(`Invalid payload range for TBuffer ${index}`);
+  }
+  const { width, height, blockSize, bytesPerIndex } = image;
+  const blockStart = image.blockOffset * 4;
+  const indexStart = image.indexOffset * 4;
+  const blockBytes = blockSize * blockSize * 4;
+  const columns = Math.ceil(width / blockSize);
+  const rows = Math.ceil(height / blockSize);
+    if (!width || !height || (blockSize !== 1 && blockSize !== 2 && blockSize !== 4) ||
+      (bytesPerIndex !== 1 && bytesPerIndex !== 2) ||
+      indexStart <= blockStart || (indexStart - blockStart) % blockBytes !== 0 ||
+      indexStart + columns * rows * bytesPerIndex > size) {
+    throw new Error(`Invalid block table for TBuffer ${index}`);
+  }
+  const payload = buffer.subarray(start, start + size);
+  const pixels = Buffer.alloc(width * height * 4);
+  for (let row = 0; row < rows; row++) {
+    for (let column = 0; column < columns; column++) {
+      const tile = payload.readUIntLE(indexStart + (row * columns + column) * bytesPerIndex, bytesPerIndex);
+      const source = blockStart + tile * blockBytes;
+      if (source + blockBytes > indexStart) throw new Error(`Invalid block index for TBuffer ${index}`);
+      const firstX = column * blockSize;
+      const firstY = row * blockSize;
+      const copyBytes = Math.min(blockSize, width - firstX) * 4;
+      for (let localY = 0; localY < blockSize && firstY + localY < height; localY++) {
+        const sourceRow = source + localY * blockSize * 4;
+        const destination = ((firstY + localY) * width + firstX) * 4;
+        payload.copy(pixels, destination, sourceRow, sourceRow + copyBytes);
+      }
+    }
+  }
+  return writeTextureDDS(buffer, header, index, outputDir, {
+    name, offset, size, width, height, format: 28, mips: 1, droppedMips: 0,
+  }, pixels);
 }
 
 /**
@@ -764,6 +869,7 @@ function writeTextureDDS(
   textureIndex: number,
   outputDir: string,
   entry: TextureEntry,
+  decodedPayload?: Buffer,
 ): ExtractionResult {
   const textureName = entry.name || `texture_${textureIndex}`;
   const format = entry.format;
@@ -786,7 +892,7 @@ function writeTextureDDS(
     throw new Error(`Invalid payload range for texture ${textureIndex}`);
   }
 
-  const payload = buffer.subarray(payloadOffset, payloadOffset + payloadSize);
+  const payload = decodedPayload ?? buffer.subarray(payloadOffset, payloadOffset + payloadSize);
 
   const expectedSize = computeTextureSize(
     width,
@@ -1021,6 +1127,8 @@ async function main() {
   if (!asset) throw new Error('Unable to read the BigData asset table');
   if (asset.type === 'Texture') {
     writeTextureDDS(buffer, header, textureIndex, outputDir, asset.texture);
+  } else if (asset.type === 'TBuffer' && asset.image) {
+    writeTBufferDDS(buffer, header, textureIndex, outputDir, asset);
   } else if ('payload' in asset) {
     writeRawAsset(buffer, header, textureIndex, outputDir, asset);
   } else {

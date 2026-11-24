@@ -2,6 +2,7 @@
 
 #### Civ 6 BLP files
 
+- [Civilization VI GameCore reference | BLP](https://cru121.github.io/civ6-gamecore-reference/exetypes/blp.html)
 - [Information on Header, Package Headers, Pointer Fixup, Type Information, Strings](https://civ6.fandom.com/wiki/BLP)
 - [Script for extracting leader images from BLP files](https://github.com/flat-arther/Civ-VI-Accessibility-Integration/blob/HEAD/scripts/Extract-LeaderImages.py)
 - [CIVBLP texture packages: extracting the game's UI icons](https://github.com/MalTeeez/civ-6-map-viewer/blob/HEAD/docs/blp-icon-extraction.md)

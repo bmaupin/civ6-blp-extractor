@@ -16,6 +16,7 @@ const __dirname = path.dirname(__filename);
 const projectRoot = path.resolve(__dirname, '..');
 
 const blpPath = path.join(projectRoot, 'workdir/assets/leader_amanitore.blp');
+const nubiaIconsPath = path.join(projectRoot, 'workdir/assets/nubia_icons.blp');
 const extractorPath = path.join(projectRoot, 'extract-texture.ts');
 const scratchDir = path.join(projectRoot, 'workdir/tmp');
 
@@ -138,10 +139,9 @@ test('lists all 76 BigData assets in leader_amanitore.blp', () => {
 });
 
 test('lists all 62 BigData assets in nubia_icons.blp without a dependency table', () => {
-  const iconsPath = path.join(projectRoot, 'workdir/assets/nubia_icons.blp');
   const stdout = execFileSync(
     process.execPath,
-    [extractorPath, '--list', iconsPath],
+    [extractorPath, '--list', nubiaIconsPath],
     { encoding: 'utf8' },
   );
   assert.match(stdout, /^\s*BigData count: 62$/m);
@@ -158,6 +158,47 @@ test('lists all 62 BigData assets in nubia_icons.blp without a dependency table'
   }
   assert.equal(rows.at(-1), '61: [TBuffer] NubiaScenario_CivSymbols55');
 });
+
+function assertNubiaDds(filePath: string, width: number, height: number, sha256: string) {
+  const dds = readFile(filePath);
+  assert.equal(dds.toString('ascii', 0, 4), 'DDS ');
+  assert.equal(dds.readUInt32LE(12), height);
+  assert.equal(dds.readUInt32LE(16), width);
+  assert.equal(dds.readUInt32LE(28), 1);
+  assert.equal(dds.toString('ascii', 84, 88), 'DX10');
+  assert.equal(dds.readUInt32LE(128), 28);
+  const pixels = getDdsPayload(dds);
+  assert.equal(pixels.length, width * height * 4);
+  assert.equal(createHash('sha256').update(pixels).digest('hex'), sha256);
+}
+
+test('extracts Nubia Civics128 by BigData index as a decoded RGBA DDS', () => {
+  const outputDir = makeOutputDir();
+  execFileSync(process.execPath, [extractorPath, nubiaIconsPath, '2', outputDir]);
+  assertNubiaDds(path.join(outputDir, 'NubiaScenario_Civics128.dds'), 128, 128,
+    'd4f177279e85c3c09a5d22de996c8187d17cca9b795f17e41172164a9b9b6574');
+});
+
+for (const { name, index, width, height, hash } of [
+  {
+    name: 'NubiaScenario_Civics38', index: 6, width: 38, height: 38,
+    hash: 'bd0584d03691a56d06874fc8411247efec43efb4389ae3d21dd25f6eaf7e8098',
+  },
+  {
+    name: 'NubiaScenario_EventBG_General', index: 49, width: 552, height: 346,
+    hash: 'd505cba3db82127119b0278a8e802268557dede153df6ab5a98b5c25bdc811a0',
+  },
+  {
+    name: 'NubiaScenario_CivSymbols55', index: 61, width: 275, height: 55,
+    hash: '2fb1aa6b2aad7e3235cf78b0a4c3facec5aece893161de68ac72b842b4e468dd',
+  },
+]) {
+  test(`extracts packed UI texture ${name} by name`, () => {
+    const result = extractTextureByName(nubiaIconsPath, `${name}.dds`, makeOutputDir());
+    assert.equal(result.textureIndex, index);
+    assertNubiaDds(result.outputPath, width, height, hash);
+  });
+}
 
 test('extracts Cornea_AO at BigData index 0 with its original BC4 payload', () => {
   const outputDir = makeOutputDir();
