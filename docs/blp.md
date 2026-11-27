@@ -20,3 +20,17 @@ Civ 7 uses a newer version of the BLP package format; these are only for referen
   - Deep-dive reference for the internal structures and binary formats behind Civilization VII's asset packaging system.
 - https://github.com/ghost-ng/blp-studio/wiki/BLP-Format-Specification
   - BLP Format Specification used for Civ 7 BLP files
+
+## Notes
+
+#### Header
+
+- `0x00`: Magic string (`CIVBLP`)
+- `0x08`: packageDataOffset (uint32) - offset to package data section
+- `0x0c`: packageDataSize (uint32) - size of package data in bytes
+- `0x10`: bigDataOffset (uint32) - offset to BigData section (embedded assets)
+- `0x14`: bigDataCount (uint32) - number of assets in BigData section
+- `0x18`: fileSize (uint32) - total BLP file size
+- `0x38`: GUID matching dlc
+- `0x48` - `0x147`: RSA-encrypted data
+- `0x148` - `0x247`: RSA signature
