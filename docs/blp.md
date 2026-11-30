@@ -1,4 +1,6 @@
-# BLP file references
+# BLP files
+
+## References
 
 #### Civ 6 BLP files
 
