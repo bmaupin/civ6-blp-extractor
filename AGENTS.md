@@ -23,3 +23,4 @@
 - Do not run Perl or Python scripts; run TypeScript files from this project or command line utilities only
 - If you use any external references for BLP files, remember this project is only for extracting Civ 6 BLP files. Civ 7 uses a newer version of BLP files that this project does not need to handle, but documentation for Civ 7 BLP files may be useful for reference.
 - Don't use `npx tsx`. Node 24 supports TypeScript so you can just use `node` to run TypeScript files.
+- Don't write logic to build BLPs; BLPs can be created using the asset cooker that comes with the Civ 6 SDK
